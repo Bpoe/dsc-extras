@@ -1,8 +1,10 @@
 # Linux component (`dsclinux`)
 
 `dsclinux` provides the DSC v3 resources `DscExtras.Linux/services` for managing
-Linux systemd units and `DscExtras.Linux/groups` for managing local groups.
-Both resources support native DSC v3 Export.
+Linux systemd units, `DscExtras.Linux/groups` for managing local groups,
+`DscExtras.Linux/files` for managing regular files, and
+`DscExtras.Linux/directories` for managing directories. Services and groups
+support native DSC v3 Export.
 Services, timers, sockets, mounts, targets, and other systemd
 unit types are supported. Names without a recognized unit-type suffix resolve to
 `.service`.
@@ -11,7 +13,8 @@ unit types are supported. Names without a recognized unit-type suffix resolve to
 
 Download the appropriate Linux AMD64 or ARM64 ZIP from a `dsclinux-vX.Y.Z`
 release. Extract `dsclinux`, `services.dsc.resource.json`,
-`groups.dsc.resource.json`, and `LICENSE` into
+`groups.dsc.resource.json`, `files.dsc.resource.json`,
+`directories.dsc.resource.json`, and `LICENSE` into
 the same directory. Make the executable runnable and add that directory to
 `PATH` and, if necessary, `DSC_RESOURCE_PATH`:
 
@@ -21,6 +24,8 @@ export PATH="$HOME/.local/bin:$PATH"
 export DSC_RESOURCE_PATH="$HOME/.local/bin"
 dsc resource list DscExtras.Linux/services
 dsc resource list DscExtras.Linux/groups
+dsc resource list DscExtras.Linux/files
+dsc resource list DscExtras.Linux/directories
 dsclinux --version
 ```
 
@@ -38,7 +43,7 @@ cd resources/linux
 go build -o dsclinux ./cmd/dsclinux
 ```
 
-Install both resource manifests alongside the built executable.
+Install the resource manifests alongside the built executable.
 
 ## Services properties
 
@@ -434,6 +439,112 @@ contract as services, with `_inDesiredState` on actual state and a second array
 of differing managed property names: `ensure`, `gid`, `members`,
 `includedMembers`, or `excludedMembers`.
 
+## Files and directories
+
+| Property | Type | Behavior |
+| --- | --- | --- |
+| `path` | string, required key | Clean absolute Linux path, such as `/etc/example.conf` |
+| `_exist` | boolean | Defaults to `true`. Set with `false` removes a regular file or empty directory |
+| `owner` | string | User name or decimal UID. Omit to preserve the existing owner |
+| `group` | string | Group name or decimal GID. Omit to preserve the existing group |
+| `mode` | string | Three or four octal digits, including special permission bits when requested. New files default to `0600` and directories to `0700` |
+
+Files additionally accept one of these write-only properties:
+
+| Property | Type | Behavior |
+| --- | --- | --- |
+| `content` | string or DSC `secureString` | Exact UTF-8 bytes, including any supplied newlines |
+| `contentBase64` | string or DSC `secureString` | Binary bytes encoded as standard base64 |
+| `sourcePath` | string | Clean absolute path to a local regular file. Copies its bytes and uses the destination's metadata rules |
+
+Omitting all three content properties preserves an existing file and creates an
+empty file when missing. An empty `content` string manages an empty file.
+Set replaces content atomically after staging it privately on the destination
+filesystem and applying ownership and permissions. Metadata-only changes apply
+in place, and compliant files keep their inode and modification time. If the
+source cannot be read, Set fails before publishing changes. With `_exist: false`
+only existence is managed.
+
+Directory properties apply to the directory itself. Nonempty directories fail
+removal. The resources require existing parent directories and run with the
+caller's identity. Choose clean paths without dot segments, repeated slashes, or
+trailing slashes. Release builds resolve names via local user and group files. Symlinks anywhere in either path, regular files with multiple
+hard links, and conflicting object types are errors. Use parent directories whose
+entries are controlled by trusted users. File content checks require the caller
+to have read access to the destination and source. The resources use Linux procfs
+for operations on pinned descriptors. JSON input has a 1 MiB limit. Use
+`sourcePath` for larger content.
+
+Get returns `path`, `_exist`, and available metadata. Test adds
+`_inDesiredState` and reports differing managed property names. Set returns the
+verified state and the names of reconciled properties. The resource omits
+content, digests, and source paths from observed state. Operational failures
+produce a JSON diagnostic on stderr and a nonzero exit status.
+
+### Filesystem examples
+
+Use a dependency when a file and its parent directory are both managed:
+
+```yaml
+$schema: https://aka.ms/dsc/schemas/v3/bundled/config/document.json
+resources:
+  - name: Application directory
+    type: DscExtras.Linux/directories
+    properties:
+      path: /var/lib/example
+      mode: "0750"
+  - name: Text configuration
+    type: DscExtras.Linux/files
+    dependsOn: ["[resourceId('DscExtras.Linux/directories', 'Application directory')]"]
+    properties:
+      path: /var/lib/example/options.conf
+      content: |
+        enabled=true
+        port=8080
+      mode: "0640"
+  - name: Binary marker
+    type: DscExtras.Linux/files
+    dependsOn: ["[resourceId('DscExtras.Linux/directories', 'Application directory')]"]
+    properties:
+      path: /var/lib/example/marker.bin
+      contentBase64: "AP8NCg=="
+  - name: Local template copy
+    type: DscExtras.Linux/files
+    dependsOn: ["[resourceId('DscExtras.Linux/directories', 'Application directory')]"]
+    properties:
+      path: /var/lib/example/template.conf
+      sourcePath: /etc/example/template.conf
+  - name: Obsolete file
+    type: DscExtras.Linux/files
+    properties:
+      path: /tmp/example-obsolete
+      _exist: false
+```
+
+Pass sensitive content through a secure DSC parameter. This example resolves the
+secret through a registered extension:
+
+```yaml
+$schema: https://aka.ms/dsc/schemas/v3/bundled/config/document.json
+parameters:
+  token:
+    type: secureString
+    defaultValue: "[secret('ApplicationToken', 'https://production.vault.azure.net/')]"
+resources:
+  - name: Application token
+    type: DscExtras.Linux/files
+    properties:
+      path: /var/lib/example/token
+      content: "[parameters('token')]"
+      mode: "0600"
+```
+
+DSC 3.3.0 redacts secure values in compliance output. Its Test output can
+include the desired input, including plain content or a source path, and DSC's
+trace-level logs can print stdin even for secure parameters. Use DSC secure
+parameters and normal logging levels for sensitive inputs. Direct `dsclinux`
+calls accept the DSC representation `{"secureString": "..."}` over stdin.
+
 ## Tests and releases
 
 ```bash
@@ -449,8 +560,8 @@ DSCLINUX_GROUPS_CONTAINER=1 go test -count=1 -timeout=6m ./internal/groups -run 
 Linux unit tests use isolated temporary configuration directories and a fake
 systemctl executor; group tests use isolated account fixtures and fake native
 commands/NSS lookups. They require neither root nor a running systemd instance.
-DSC CLI integration tests cover both resources using fake managers in child
-test processes and skip
+DSC CLI integration tests use fake service and group managers in child test
+processes and real filesystem operations in temporary directories. They skip
 when DSC is unavailable unless `DSCLINUX_REQUIRE_DSC=1`.
 
 The opt-in real-systemd test needs Docker supporting privileged containers and
@@ -466,7 +577,7 @@ migrated, and removes the container and image afterward. It never mounts host
 account databases. Both container suites are mandatory CI packaging gates.
 
 `.github/workflows/dsclinux.yml` validates this component independently, builds
-Linux AMD64/ARM64 ZIP archives containing the executable, both manifests, and license,
+Linux AMD64/ARM64 ZIP archives containing the executable, all four manifests, and license,
 and creates **draft** releases for stable `dsclinux-vX.Y.Z` tags reachable from
 `main`. The tag supplies the executable/archive/manifest version; untagged
 builds use the manifests' shared initial version `0.1.0`. The `dscpm` pipeline is

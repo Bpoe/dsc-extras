@@ -1,0 +1,81 @@
+{
+  "$schema": "https://aka.ms/dsc/schemas/v3.1/bundled/resource/manifest.json",
+  "type": "DscExtras.Linux/files",
+  "version": "0.1.0",
+  "description": "Manage Linux regular files",
+  "kind": "resource",
+  "get": {
+    "executable": "dsclinux",
+    "args": ["files", "get"],
+    "input": "stdin"
+  },
+  "test": {
+    "executable": "dsclinux",
+    "args": ["files", "test"],
+    "input": "stdin",
+    "return": "stateAndDiff"
+  },
+  "set": {
+    "executable": "dsclinux",
+    "args": ["files", "set"],
+    "input": "stdin",
+    "implementsPretest": true,
+    "handlesExist": true,
+    "return": "stateAndDiff"
+  },
+  "schema": {
+    "embedded": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "Linux files",
+      "description": "Specify at most one of content, contentBase64, and sourcePath.",
+      "type": "object",
+      "required": ["path"],
+      "properties": {
+        "path": {
+          "description": "Clean absolute Linux path.",
+          "type": "string",
+          "pattern": "^/",
+          "x-dsc-key": true
+        },
+        "_exist": {
+          "type": "boolean",
+          "default": true
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "group": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "description": "Three or four octal permission digits.",
+          "type": "string",
+          "pattern": "^[0-7]{3,4}$"
+        },
+        "content": {
+          "description": "Exact UTF-8 file content as a string or DSC secureString object.",
+          "type": ["string", "object"],
+          "writeOnly": true
+        },
+        "contentBase64": {
+          "description": "File bytes encoded in standard base64 as a string or DSC secureString object.",
+          "type": ["string", "object"],
+          "writeOnly": true
+        },
+        "sourcePath": {
+          "description": "Absolute path to a local regular source file.",
+          "type": "string",
+          "pattern": "^/",
+          "writeOnly": true
+        },
+        "_inDesiredState": {
+          "type": ["boolean", "null"],
+          "readOnly": true
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

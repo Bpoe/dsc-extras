@@ -46,6 +46,7 @@ while IFS= read -r tag; do
       ;;
   esac
 
+  linux_filesystem_manifests=""
   for arch in amd64 arm64; do
     platform="linux_${arch}"
     asset="${component}-${version}-linux-${arch}.zip"
@@ -59,11 +60,32 @@ while IFS= read -r tag; do
     args=(publish --repository "$site_dir" --package "$package" \
       --package-version "$version" --platform "$platform" \
       --archive-url "https://github.com/${GH_REPO}/releases/download/${tag}/${asset}")
-    for i in "${!manifests[@]}"; do
-      actual_type="$(unzip -p "$archive" "${manifests[$i]}" | jq -er '.type')"
-      actual_version="$(unzip -p "$archive" "${manifests[$i]}" | jq -er '.version')"
-      if [[ "$actual_type" != "${types[$i]}" || "$actual_version" != "$version" ]]; then
-        echo "Unexpected manifest in $asset: ${manifests[$i]}: type=$actual_type, version=$actual_version" >&2
+    archive_manifests=("${manifests[@]}")
+    archive_types=("${types[@]}")
+    if [[ "$component" == dsclinux ]]; then
+      # Older archives predate the filesystem resources. New archives must
+      # contain the pair, and both architectures must advertise the same set.
+      entries="$(unzip -Z1 "$archive")"
+      filesystem_count=0
+      for resource in files directories; do
+        manifest="$resource.dsc.resource.json"
+        if grep -Fxq "$manifest" <<< "$entries"; then
+          archive_manifests+=("$manifest")
+          archive_types+=("DscExtras.Linux/$resource")
+          filesystem_count=$((filesystem_count + 1))
+        fi
+      done
+      if [[ "$filesystem_count" == 1 || ( -n "$linux_filesystem_manifests" && "$filesystem_count" != "$linux_filesystem_manifests" ) ]]; then
+        echo "Inconsistent Linux filesystem manifests in $asset" >&2
+        exit 1
+      fi
+      linux_filesystem_manifests="$filesystem_count"
+    fi
+    for i in "${!archive_manifests[@]}"; do
+      actual_type="$(unzip -p "$archive" "${archive_manifests[$i]}" | jq -er '.type')"
+      actual_version="$(unzip -p "$archive" "${archive_manifests[$i]}" | jq -er '.version')"
+      if [[ "$actual_type" != "${archive_types[$i]}" || "$actual_version" != "$version" ]]; then
+        echo "Unexpected manifest in $asset: ${archive_manifests[$i]}: type=$actual_type, version=$actual_version" >&2
         exit 1
       fi
       args+=(--resource "${actual_type}@${actual_version}")

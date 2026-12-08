@@ -1,0 +1,64 @@
+{
+  "$schema": "https://aka.ms/dsc/schemas/v3.1/bundled/resource/manifest.json",
+  "type": "DscExtras.Linux/directories",
+  "version": "0.1.0",
+  "description": "Manage Linux directories",
+  "kind": "resource",
+  "get": {
+    "executable": "dsclinux",
+    "args": ["directories", "get"],
+    "input": "stdin"
+  },
+  "test": {
+    "executable": "dsclinux",
+    "args": ["directories", "test"],
+    "input": "stdin",
+    "return": "stateAndDiff"
+  },
+  "set": {
+    "executable": "dsclinux",
+    "args": ["directories", "set"],
+    "input": "stdin",
+    "implementsPretest": true,
+    "handlesExist": true,
+    "return": "stateAndDiff"
+  },
+  "schema": {
+    "embedded": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "Linux directories",
+      "type": "object",
+      "required": ["path"],
+      "properties": {
+        "path": {
+          "description": "Clean absolute Linux path.",
+          "type": "string",
+          "pattern": "^/",
+          "x-dsc-key": true
+        },
+        "_exist": {
+          "type": "boolean",
+          "default": true
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "group": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "description": "Three or four octal permission digits.",
+          "type": "string",
+          "pattern": "^[0-7]{3,4}$"
+        },
+        "_inDesiredState": {
+          "type": ["boolean", "null"],
+          "readOnly": true
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}
