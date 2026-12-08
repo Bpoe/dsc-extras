@@ -9,12 +9,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
 )
-
-const aclAccess = "system.posix_acl_access"
 
 func fixtureACL() []byte {
 	// An extended ACL with a read-only named user, a write-only owning
@@ -25,7 +24,7 @@ func fixtureACL() []byte {
 		tag, perm uint16
 		id        uint32
 	}{
-		{1, 6, ^uint32(0)}, {2, 4, uint32(os.Geteuid() + 1)},
+		{1, 6, ^uint32(0)}, {2, 4, uint32(os.Geteuid())},
 		{4, 2, ^uint32(0)}, {16, 4, ^uint32(0)}, {32, 0, ^uint32(0)},
 	} {
 		acl = binary.LittleEndian.AppendUint16(acl, entry.tag)
@@ -42,28 +41,16 @@ func TestReplacementPreservesACLAndXattrs(t *testing.T) {
 	}
 	setTestAttr(t, path, "user.binary", []byte{0, 255, 13, 10})
 	setTestAttr(t, path, "user.empty", nil)
-	// Namespace-restricted test runners may be unable to encode the named
-	// user ID. In the capable container the real extended ACL is mandatory.
-	aclErr := unix.Setxattr(path, aclAccess, fixtureACL(), 0)
-	if aclErr != nil && (os.Getenv("DSCLINUX_REQUIRE_XATTRS") == "1" ||
-		(!errors.Is(aclErr, unix.EINVAL) && !errors.Is(aclErr, unix.EOPNOTSUPP))) {
-		t.Fatal(aclErr)
-	}
+	setTestAttr(t, path, posixACL, fixtureACL())
 	trustedErr := unix.Setxattr(path, "trusted.dsclinux-test", []byte("privileged"), 0)
-	if trustedErr == nil {
-		// VFS capability revision 2, effective flag, CAP_NET_BIND_SERVICE.
-		capability := make([]byte, 20)
-		binary.LittleEndian.PutUint32(capability, 0x02000001)
-		binary.LittleEndian.PutUint32(capability[4:], 1<<unix.CAP_NET_BIND_SERVICE)
-		setTestAttr(t, path, "security.capability", capability)
-	} else if os.Getenv("DSCLINUX_REQUIRE_XATTRS") == "1" {
+	if os.Getenv("DSCLINUX_REQUIRE_XATTRS") == "1" && trustedErr != nil {
 		t.Fatal(trustedErr)
 	}
 	before := statFile(t, path)
 	want := testXattrs(t, path)
 	for name, expected := range map[string]bool{
-		"user.binary": true, "user.empty": true, aclAccess: aclErr == nil,
-		"trusted.dsclinux-test": trustedErr == nil, "security.capability": trustedErr == nil,
+		"user.binary": true, "user.empty": true, posixACL: true,
+		"trusted.dsclinux-test": trustedErr == nil,
 	} {
 		if _, present := want[name]; present != expected {
 			t.Fatalf("unexpected fixture attribute visibility for %s", name)
@@ -71,13 +58,6 @@ func TestReplacementPreservesACLAndXattrs(t *testing.T) {
 	}
 	desired := Desired{Path: path, Content: ptr(Content("updated"))}
 	_, _, err := Reconcile("set", false, desired)
-	if trustedErr != nil {
-		if !errors.Is(err, errXattrVisibility) {
-			t.Fatalf("expected rejection when privileged attributes could be hidden: %v", err)
-		}
-		assertOriginal(t, path, before, want)
-		return
-	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,49 +70,64 @@ func TestReplacementPreservesACLAndXattrs(t *testing.T) {
 	}
 }
 
-func TestReplacementRejectsHiddenTrustedAttribute(t *testing.T) {
+func TestReplacementPreservesCapabilities(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "target")
-	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("original"), 0640); err != nil {
 		t.Fatal(err)
 	}
-	requireTrustedTestAttr(t, path)
+	// VFS capability revision 2, effective flag, CAP_NET_BIND_SERVICE.
+	capability := make([]byte, 20)
+	binary.LittleEndian.PutUint32(capability, 0x02000001)
+	binary.LittleEndian.PutUint32(capability[4:], 1<<unix.CAP_NET_BIND_SERVICE)
+	if err := unix.Setxattr(path, fileCapability, capability, 0); err != nil {
+		if os.Getenv("DSCLINUX_REQUIRE_XATTRS") != "1" &&
+			(errors.Is(err, unix.EPERM) || errors.Is(err, unix.EOPNOTSUPP)) {
+			t.Skipf("file capability fixture is unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
 	before := statFile(t, path)
 	want := testXattrs(t, path)
+	if _, present := want[fileCapability]; !present {
+		t.Fatal("expected to read the existing file capability")
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	child := exec.CommandContext(t.Context(), executable, "-test.run=^TestReplacementWithoutTrustedVisibilityProcess$")
-	child.Env = append(os.Environ(), "DSCLINUX_TEST_HIDDEN_ATTR_FILE="+path)
+	child := exec.CommandContext(t.Context(), executable, "-test.run=^TestReplacementWithoutSetFCAPProcess$")
+	child.Env = append(os.Environ(), "DSCLINUX_TEST_CAPABILITY_FILE="+path)
 	if output, err := child.CombinedOutput(); err != nil {
 		t.Fatalf("restricted replacement test: %v\n%s", err, output)
 	}
 	assertOriginal(t, path, before, want)
+
+	reconcile(t, "set", false, Desired{Path: path, Mode: ptr("0740"), Content: ptr(Content("updated"))}, "mode", "content")
+	assertBytes(t, path, []byte("updated"))
+	if got := testXattrs(t, path); !maps.EqualFunc(want, got, bytes.Equal) {
+		t.Fatal("replacement did not preserve file capabilities")
+	}
 }
 
-func TestReplacementWithoutTrustedVisibilityProcess(t *testing.T) {
-	path := os.Getenv("DSCLINUX_TEST_HIDDEN_ATTR_FILE")
+func TestReplacementWithoutSetFCAPProcess(t *testing.T) {
+	path := os.Getenv("DSCLINUX_TEST_CAPABILITY_FILE")
 	if path == "" {
 		return
 	}
-	// Linux capabilities are per-thread. Keep the reconciliation syscalls
-	// on this thread after clearing its effective CAP_SYS_ADMIN.
+	// Capabilities are per-thread. Keep reconciliation on this thread.
 	runtime.LockOSThread()
 	header := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
 	var capabilities [2]unix.CapUserData
 	if err := unix.Capget(&header, &capabilities[0]); err != nil {
 		t.Fatal(err)
 	}
-	capabilities[0].Effective &^= 1 << unix.CAP_SYS_ADMIN
+	capabilities[0].Effective &^= 1 << unix.CAP_SETFCAP
 	if err := unix.Capset(&header, &capabilities[0]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := unix.Getxattr(path, "trusted.dsclinux-test", nil); !errors.Is(err, unix.ENODATA) {
-		t.Fatalf("expected the kernel to hide the existing attribute: %v", err)
-	}
 	_, _, err := Reconcile("set", false, Desired{Path: path, Content: ptr(Content("updated"))})
-	if !errors.Is(err, errXattrVisibility) {
-		t.Fatalf("expected replacement to fail without attribute visibility: %v", err)
+	if !errors.Is(err, unix.EPERM) || !strings.Contains(err.Error(), "preserve file capabilities") {
+		t.Fatalf("expected replacement to fail when file capabilities cannot be restored: %v", err)
 	}
 }
 
@@ -141,7 +136,6 @@ func TestReplacementPreservesSELinuxLabel(t *testing.T) {
 	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	requireTrustedTestAttr(t, path)
 	const label = "security.selinux"
 	want := testXattrs(t, path)
 	if _, present := want[label]; !present {
@@ -165,20 +159,44 @@ func TestReplacementPreservesSELinuxLabel(t *testing.T) {
 	}
 }
 
-func TestReplacementRejectsIncompatibleACL(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "target")
-	if err := os.WriteFile(path, []byte("original"), 0640); err != nil {
+func TestReplacementAppliesChmodToACL(t *testing.T) {
+	parent := t.TempDir()
+	path := filepath.Join(parent, "target")
+	reference := filepath.Join(parent, "chmod-reference")
+	for _, file := range []string{path, reference} {
+		if err := os.WriteFile(file, []byte("original"), 0640); err != nil {
+			t.Fatal(err)
+		}
+		setTestAttr(t, file, posixACL, fixtureACL())
+		setTestAttr(t, file, "user.marker", []byte{0, 255})
+	}
+	if err := os.Chmod(reference, 0654); err != nil {
 		t.Fatal(err)
 	}
-	requireTrustedTestAttr(t, path)
-	setTestAttr(t, path, aclAccess, fixtureACL())
-	before := statFile(t, path)
-	want := testXattrs(t, path)
-	_, _, err := Reconcile("set", false, Desired{Path: path, Mode: ptr("0600"), Content: ptr(Content("updated"))})
-	if err == nil || err.Error() != "requested metadata conflicts with existing file attributes" {
-		t.Fatalf("expected staged ACL conflict: %v", err)
+	want := testXattrs(t, reference)
+	got := reconcile(t, "set", false, Desired{Path: path, Mode: ptr("0654"), Content: ptr(Content("updated"))},
+		"mode", "content")
+	if got.Mode != "0654" || !maps.EqualFunc(want, testXattrs(t, path), bytes.Equal) {
+		t.Fatal("replacement ACL differs from native chmod")
 	}
-	assertOriginal(t, path, before, want)
+	assertBytes(t, path, []byte("updated"))
+}
+
+func TestReplacementPreservesReadOnlyFileAttributes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	setTestAttr(t, path, "user.marker", []byte{0, 255})
+	if err := os.Chmod(path, 0440); err != nil {
+		t.Fatal(err)
+	}
+	want := testXattrs(t, path)
+	got := reconcile(t, "set", false, Desired{Path: path, Content: ptr(Content("updated"))}, "content")
+	if got.Mode != "0440" || !maps.EqualFunc(want, testXattrs(t, path), bytes.Equal) {
+		t.Fatal("replacement changed the read-only file's metadata")
+	}
+	assertBytes(t, path, []byte("updated"))
 }
 
 func TestReplacementDoesNotAddInheritedACL(t *testing.T) {
@@ -187,22 +205,11 @@ func TestReplacementDoesNotAddInheritedACL(t *testing.T) {
 	if err := os.WriteFile(path, []byte("original"), 0640); err != nil {
 		t.Fatal(err)
 	}
-	requireTrustedTestAttr(t, path)
 	setTestAttr(t, parent, "system.posix_acl_default", fixtureACL())
 	want := testXattrs(t, path)
 	reconcile(t, "set", false, Desired{Path: path, Content: ptr(Content("updated"))}, "content")
 	if got := testXattrs(t, path); !maps.EqualFunc(want, got, bytes.Equal) {
 		t.Fatal("replacement introduced inherited attributes")
-	}
-}
-
-func requireTrustedTestAttr(t *testing.T, path string) {
-	t.Helper()
-	if err := unix.Setxattr(path, "trusted.dsclinux-test", nil, 0); err != nil {
-		if os.Getenv("DSCLINUX_REQUIRE_XATTRS") == "1" {
-			t.Fatal(err)
-		}
-		t.Skipf("filesystem or execution context does not allow privileged test attributes: %v", err)
 	}
 }
 

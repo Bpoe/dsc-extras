@@ -3,7 +3,6 @@ package filesystem
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -14,31 +13,17 @@ import (
 // Linux caps both an attribute value and the list of attribute names at 64 KiB.
 const maxXattrBytes = 64 << 10
 
-var errXattrVisibility = errors.New("cannot verify visibility of privileged file attributes")
-
-// Linux can omit trusted.* names from listxattr without reporting an error.
-// Prove visibility on the private staged inode, without touching the original.
-func requireXattrVisibility(fd int) error {
-	const probe = "trusted.dsclinux-visibility"
-	if err := unix.Fsetxattr(fd, probe, nil, unix.XATTR_CREATE); err != nil {
-		return fmt.Errorf("%w: %w", errXattrVisibility, err)
-	}
-	names, err := attributeNames(fdPath(fd))
-	if err != nil {
-		return err
-	}
-	if err := unix.Fremovexattr(fd, probe); err != nil {
-		return fsError("remove staged attribute probe", err)
-	}
-	if !slices.Contains(names, probe) {
-		return errXattrVisibility
-	}
-	return nil
-}
+const (
+	posixACL       = "system.posix_acl_access"
+	fileCapability = "security.capability"
+)
 
 func attributeNames(path string) ([]string, error) {
 	var list [maxXattrBytes]byte
 	n, err := unix.Listxattr(path, list[:])
+	if errors.Is(err, unix.EOPNOTSUPP) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, fsError("list file attributes", err)
 	}
@@ -60,8 +45,8 @@ func readXattrs(fd int) (map[string][]byte, error) {
 	// Probe well-known security attributes explicitly as some filesystems or
 	// policies may omit them from listxattr.
 	requested := map[string]bool{
-		"system.posix_acl_access": false, "system.nfs4_acl": false,
-		"security.selinux": false, "security.capability": false,
+		posixACL: false, "system.nfs4_acl": false,
+		"security.selinux": false, fileCapability: false,
 		"security.ima": false, "security.evm": false,
 	}
 	for _, name := range names {
@@ -94,11 +79,11 @@ func preserveXattrs(fd int, want map[string][]byte) error {
 			}
 		}
 	}
-	// Restore capabilities after the writes and changes to ownership, mode, or
-	// other attributes. Those operations may clear them.
+	// Install the access ACL after other attributes. It can make the inode
+	// read-only to the caller, including for subsequent user.* writes.
 	names := slices.Sorted(maps.Keys(want))
-	if i := slices.Index(names, "security.capability"); i >= 0 {
-		names = append(slices.Delete(names, i, i+1), "security.capability")
+	if i := slices.Index(names, posixACL); i >= 0 {
+		names = append(slices.Delete(names, i, i+1), posixACL)
 	}
 	for _, name := range names {
 		if actual, ok := have[name]; ok && bytes.Equal(actual, want[name]) {
@@ -114,6 +99,18 @@ func preserveXattrs(fd int, want map[string][]byte) error {
 	}
 	if !maps.EqualFunc(want, actual, bytes.Equal) {
 		return errors.New("staged file attributes differ from destination attributes")
+	}
+	return nil
+}
+
+func verifyXattr(fd int, name string, want []byte) error {
+	var value [maxXattrBytes]byte
+	n, err := unix.Fgetxattr(fd, name, value[:])
+	if err != nil {
+		return fsError("verify staged file attribute", err)
+	}
+	if !bytes.Equal(value[:n], want) {
+		return errors.New("staged file attribute differs from destination attribute")
 	}
 	return nil
 }

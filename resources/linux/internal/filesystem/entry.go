@@ -172,7 +172,8 @@ func setMetadata(parent int, name string, fd int, directory bool, m metadata) (*
 // Stage in a private directory on the destination filesystem so verified
 // contents and final metadata are in place before the file is visible.
 func replaceFile(parent int, name string, previous int, stat *unix.Stat_t, m metadata, content payload) (*unix.Stat_t, error) {
-	if m.mode < 0 {
+	modeManaged := m.mode >= 0
+	if !modeManaged {
 		m.mode = 0600
 		if stat != nil {
 			m.mode = int(stat.Mode & 07777)
@@ -211,9 +212,6 @@ func replaceFile(parent int, name string, previous int, stat *unix.Stat_t, m met
 	defer file.Close()
 	var attributes map[string][]byte
 	if previous >= 0 {
-		if err := requireXattrVisibility(fd); err != nil {
-			return nil, err
-		}
 		attributes, err = readXattrs(previous)
 		if err != nil {
 			return nil, err
@@ -236,19 +234,37 @@ func replaceFile(parent int, name string, previous int, stat *unix.Stat_t, m met
 	if !match {
 		return nil, errors.New("staged file content did not converge")
 	}
-	if _, err := setMetadata(stage, entry, fd, false, m); err != nil {
-		return nil, err
-	}
+	// Preserve attributes while the staged file is writable. Then let the
+	// kernel apply the final mode to the copied access ACL.
+	capability, hasCapability := attributes[fileCapability]
 	if attributes != nil {
+		interim := m
+		interim.mode = 0600
+		if _, err := setMetadata(stage, entry, fd, false, interim); err != nil {
+			return nil, err
+		}
+		delete(attributes, fileCapability)
 		if err := preserveXattrs(fd, attributes); err != nil {
 			return nil, err
 		}
-		staged, err := checkEntry(stage, entry, fd, false)
-		if err != nil {
-			return nil, err
+	}
+	if _, err := setMetadata(stage, entry, fd, false, m); err != nil {
+		return nil, err
+	}
+	for _, name := range []string{posixACL, "system.nfs4_acl", "security.selinux"} {
+		if value, present := attributes[name]; present && (!modeManaged || name == "security.selinux") {
+			if err := verifyXattr(fd, name, value); err != nil {
+				return nil, err
+			}
 		}
-		if len(m.differences(staged, nil)) != 0 {
-			return nil, errors.New("requested metadata conflicts with existing file attributes")
+	}
+	// Content writes, chown, and chmod can affect file capabilities.
+	if hasCapability {
+		if err := unix.Fsetxattr(fd, fileCapability, capability, 0); err != nil {
+			return nil, fsError("preserve file capabilities", err)
+		}
+		if err := verifyXattr(fd, fileCapability, capability); err != nil {
+			return nil, err
 		}
 	}
 	if err := file.Sync(); err != nil {
