@@ -209,6 +209,23 @@ func replaceFile(parent int, name string, previous int, stat *unix.Stat_t, m met
 	defer unix.Unlinkat(stage, entry, 0)
 	file := os.NewFile(uintptr(fd), entry)
 	defer file.Close()
+	var attributes map[string][]byte
+	if previous >= 0 {
+		if err := requireXattrVisibility(fd); err != nil {
+			return nil, err
+		}
+		attributes, err = readXattrs(previous)
+		if err != nil {
+			return nil, err
+		}
+		// Integrity metadata can authenticate the old bytes or inode.
+		if _, signed := attributes["security.ima"]; signed {
+			return nil, errors.New("cannot preserve content integrity metadata across file replacement")
+		}
+		if _, signed := attributes["security.evm"]; signed {
+			return nil, errors.New("cannot preserve content integrity metadata across file replacement")
+		}
+	}
 	if _, err := io.Copy(file, content.reader()); err != nil {
 		return nil, fsError("write staged file", err)
 	}
@@ -222,6 +239,18 @@ func replaceFile(parent int, name string, previous int, stat *unix.Stat_t, m met
 	if _, err := setMetadata(stage, entry, fd, false, m); err != nil {
 		return nil, err
 	}
+	if attributes != nil {
+		if err := preserveXattrs(fd, attributes); err != nil {
+			return nil, err
+		}
+		staged, err := checkEntry(stage, entry, fd, false)
+		if err != nil {
+			return nil, err
+		}
+		if len(m.differences(staged, nil)) != 0 {
+			return nil, errors.New("requested metadata conflicts with existing file attributes")
+		}
+	}
 	if err := file.Sync(); err != nil {
 		return nil, fsError("sync staged file", err)
 	}
@@ -234,7 +263,7 @@ func replaceFile(parent int, name string, previous int, stat *unix.Stat_t, m met
 		if err != nil {
 			return nil, err
 		}
-		if current.Mode != stat.Mode || current.Uid != stat.Uid || current.Gid != stat.Gid {
+		if current.Ctim != stat.Ctim || current.Mode != stat.Mode || current.Uid != stat.Uid || current.Gid != stat.Gid {
 			return nil, errors.New("destination metadata changed while staging the file")
 		}
 	}

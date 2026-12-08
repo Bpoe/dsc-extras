@@ -61,11 +61,23 @@ func TestFileReconciliation(t *testing.T) {
 	desired.Group = ptr(strconv.Itoa(os.Getegid()))
 	reconcile(t, "test", false, desired, "mode", "content")
 	before := statFile(t, path)
-	reconcile(t, "set", false, desired, "mode", "content")
-	assertBytes(t, path, []byte(text))
-	if os.SameFile(before, statFile(t, path)) {
-		t.Fatal("content change did not publish a new inode")
+	_, _, err := Reconcile("set", false, desired)
+	canReplace := !errors.Is(err, errXattrVisibility)
+	if canReplace {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.SameFile(before, statFile(t, path)) {
+			t.Fatal("content change did not publish a new inode")
+		}
+	} else {
+		assertBytes(t, path, nil)
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		reconcile(t, "set", false, desired, "_exist", "owner", "group", "mode", "content")
 	}
+	assertBytes(t, path, []byte(text))
 	stamp := time.Unix(1234567890, 0)
 	if err := os.Chtimes(path, stamp, stamp); err != nil {
 		t.Fatal(err)
@@ -80,27 +92,29 @@ func TestFileReconciliation(t *testing.T) {
 		t.Fatal("compliant content or metadata-only update replaced the file or changed mtime")
 	}
 
-	binary := Desired{Path: path, ContentBase64: ptr(Content("AP8NCg=="))}
-	actual := reconcile(t, "get", false, Desired{Path: path})
-	replaced := reconcile(t, "set", false, binary, "contentBase64")
-	assertBytes(t, path, []byte{0, 255, 13, 10})
-	if replaced.Mode != actual.Mode || replaced.Owner != actual.Owner || replaced.Group != actual.Group {
-		t.Fatal("replacement changed unmanaged metadata")
-	}
-	reconcile(t, "set", false, Desired{Path: path})
-	assertBytes(t, path, []byte{0, 255, 13, 10})
+	if canReplace {
+		binary := Desired{Path: path, ContentBase64: ptr(Content("AP8NCg=="))}
+		actual := reconcile(t, "get", false, Desired{Path: path})
+		replaced := reconcile(t, "set", false, binary, "contentBase64")
+		assertBytes(t, path, []byte{0, 255, 13, 10})
+		if replaced.Mode != actual.Mode || replaced.Owner != actual.Owner || replaced.Group != actual.Group {
+			t.Fatal("replacement changed unmanaged metadata")
+		}
+		reconcile(t, "set", false, Desired{Path: path})
+		assertBytes(t, path, []byte{0, 255, 13, 10})
 
-	source := filepath.Join(t.TempDir(), "source")
-	data := bytes.Repeat([]byte{0xff, 0, 13, 10, 0x82}, 15_000)
-	if err := os.WriteFile(source, data, 0600); err != nil {
-		t.Fatal(err)
+		source := filepath.Join(t.TempDir(), "source")
+		data := bytes.Repeat([]byte{0xff, 0, 13, 10, 0x82}, 15_000)
+		if err := os.WriteFile(source, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		local := Desired{Path: path, SourcePath: &source}
+		reconcile(t, "set", false, local, "sourcePath")
+		assertBytes(t, path, data)
+		reconcile(t, "set", false, local)
+		reconcile(t, "set", false, Desired{Path: path, Content: ptr(Content(""))}, "content")
+		assertBytes(t, path, nil)
 	}
-	local := Desired{Path: path, SourcePath: &source}
-	reconcile(t, "set", false, local, "sourcePath")
-	assertBytes(t, path, data)
-	reconcile(t, "set", false, local)
-	reconcile(t, "set", false, Desired{Path: path, Content: ptr(Content(""))}, "content")
-	assertBytes(t, path, nil)
 	absent := Desired{Path: path, Exist: ptr(false), SourcePath: ptr("/missing-source")}
 	reconcile(t, "test", false, absent, "_exist")
 	reconcile(t, "set", false, absent, "_exist")
@@ -267,7 +281,13 @@ func TestOwnershipReconciliation(t *testing.T) {
 		reconcile(t, "test", false, desired, "group", "mode")
 		reconcile(t, "set", false, desired, "group", "mode")
 		actual := reconcile(t, "test", false, desired)
-		replaced := reconcile(t, "set", false, Desired{Path: path, Content: ptr(Content("updated"))}, "content")
+		replaced, _, err := Reconcile("set", false, Desired{Path: path, Content: ptr(Content("updated"))})
+		if errors.Is(err, errXattrVisibility) {
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
 		if actual.Group != replaced.Group || actual.Mode != replaced.Mode {
 			t.Fatal("replacement lost the file's unmanaged group or special mode bits")
 		}

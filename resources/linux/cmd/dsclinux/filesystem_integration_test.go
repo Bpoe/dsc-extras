@@ -172,12 +172,35 @@ func TestDSCFilesystemIntegration(t *testing.T) {
 	assertFile([]byte(text))
 	desired["mode"] = "0640"
 	invoke("files", "set", desired).checkSet(t, true, "mode")
+	desired["content"] = map[string]string{"secureString": secret}
+	invoke("files", "test", desired).checkDiff(t, false, "content")
+	if output, stderr, err := rawResource("files", "set", desired); err != nil {
+		if !bytes.Contains(stderr, []byte("cannot verify visibility of privileged file attributes")) {
+			t.Fatalf("unexpected replacement failure: %v\n%s", err, stderr)
+		}
+		assertFile([]byte(text))
+	} else {
+		var result filesystemResult
+		if err := json.Unmarshal(output, &result); err != nil {
+			t.Fatal(err)
+		}
+		result.checkObserved(t)
+		result.checkSet(t, true, "content")
+		assertFile([]byte(secret))
+	}
 	delete(desired, "content")
+	resetPath := func(name string) {
+		t.Helper()
+		path = filepath.Join(root, name)
+		desired["path"] = path
+	}
+	resetPath("secure-binary")
 	desired["contentBase64"] = map[string]string{"secureString": "c2VjdXJlLW1hcmtlci1xN1AyQnM="}
-	invoke("files", "set", desired).checkSet(t, true, "contentBase64")
+	invoke("files", "set", desired).checkSet(t, true, "_exist", "mode", "contentBase64")
 	assertFile([]byte(secret))
+	resetPath("binary")
 	desired["contentBase64"] = "AP8NCg=="
-	invoke("files", "set", desired).checkSet(t, true, "contentBase64")
+	invoke("files", "set", desired).checkSet(t, true, "_exist", "mode", "contentBase64")
 	assertFile([]byte{0, 255, 13, 10})
 	delete(desired, "contentBase64")
 	delete(desired, "mode")
@@ -189,11 +212,8 @@ func TestDSCFilesystemIntegration(t *testing.T) {
 	if err := os.WriteFile(source, []byte("from local source"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	result = invoke("files", "set", desired)
-	result.checkSet(t, true, "sourcePath")
-	if result.After["mode"] != "0640" {
-		t.Fatal("replacement changed unmanaged mode")
-	}
+	resetPath("local-copy")
+	invoke("files", "set", desired).checkSet(t, true, "_exist", "sourcePath")
 	assertFile([]byte("from local source"))
 	stamp := time.Unix(1234567890, 0)
 	if err := os.Chtimes(path, stamp, stamp); err != nil {
@@ -232,6 +252,7 @@ func TestDSCFilesystemIntegration(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(discovery, "fixture.dsc.extension.json"), filesystemJSON(t, extension), 0600); err != nil {
 			t.Fatal(err)
 		}
+		resetPath("extension-value")
 		config := map[string]any{
 			"$schema": "https://aka.ms/dsc/schemas/v3/bundled/config/document.json",
 			"parameters": map[string]any{"text": map[string]string{
@@ -259,8 +280,8 @@ func TestDSCFilesystemIntegration(t *testing.T) {
 			actual.checkObserved(t)
 			return actual
 		}
-		configInvoke("test").checkDiff(t, false, "content")
-		configInvoke("set").checkSet(t, true, "content")
+		configInvoke("test").checkDiff(t, false, "_exist", "content")
+		configInvoke("set").checkSet(t, true, "_exist", "content")
 		assertFile([]byte(fromExtension))
 		configInvoke("test").checkDiff(t, true)
 		configInvoke("get")

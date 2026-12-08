@@ -460,10 +460,19 @@ Files additionally accept one of these write-only properties:
 Omitting all three content properties preserves an existing file and creates an
 empty file when missing. An empty `content` string manages an empty file.
 Set replaces content atomically after staging it privately on the destination
-filesystem and applying ownership and permissions. Metadata-only changes apply
-in place, and compliant files keep their inode and modification time. If the
-source cannot be read, Set fails before publishing changes. With `_exist: false`
-only existence is managed.
+filesystem. Before publishing, it verifies that the new inode preserves the
+existing file's ACLs and extended attributes, including supported SELinux labels
+and file capabilities. It removes any extra attributes inherited during staging.
+Linux can hide privileged attributes from the caller, so replacing existing
+content requires a filesystem and execution context that can verify visibility
+of the `trusted.*` namespace. This typically requires `CAP_SYS_ADMIN` in the
+initial user namespace. Set leaves the original file in place if visibility
+cannot be verified, an attribute cannot be reproduced, the requested mode
+conflicts with the existing ACL, or the file has IMA or EVM integrity metadata.
+Creation and in-place metadata changes use their usual filesystem permissions,
+and compliant files keep their inode and modification time. If the source
+cannot be read, Set fails before publishing changes. With `_exist: false` only
+existence is managed.
 
 Directory properties apply to the directory itself. Nonempty directories fail
 removal. The resources require existing parent directories and run with the
@@ -562,7 +571,9 @@ systemctl executor; group tests use isolated account fixtures and fake native
 commands/NSS lookups. They require neither root nor a running systemd instance.
 DSC CLI integration tests use fake service and group managers in child test
 processes and real filesystem operations in temporary directories. They skip
-when DSC is unavailable unless `DSCLINUX_REQUIRE_DSC=1`.
+when DSC is unavailable unless `DSCLINUX_REQUIRE_DSC=1`. CI also runs
+filesystem tests in a disposable Docker container with `CAP_SYS_ADMIN` to
+verify ACLs and privileged extended attributes on replacement.
 
 The opt-in real-systemd test needs Docker supporting privileged containers and
 private cgroup namespaces. It builds a disposable Debian systemd image and

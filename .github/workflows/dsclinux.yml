@@ -91,6 +91,15 @@ jobs:
         run: go test ./...
       - name: Race test
         run: go test -race ./...
+      - name: Test privileged file attributes in a disposable container
+        run: |
+          test_dir=$(mktemp -d)
+          trap 'rm -rf "$test_dir"' EXIT
+          CGO_ENABLED=0 go test -c -o "$test_dir/filesystem.test" ./internal/filesystem
+          docker run --rm --network none --cap-add SYS_ADMIN \
+            --security-opt no-new-privileges --env DSCLINUX_REQUIRE_XATTRS=1 \
+            --mount "type=bind,src=$test_dir,dst=/tests,readonly" \
+            debian:bookworm-slim /tests/filesystem.test -test.v
 
   systemd-container:
     runs-on: ubuntu-latest
