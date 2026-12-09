@@ -21,7 +21,8 @@ test "$(find "$packages" -type f -name dsclinux | wc -l)" -eq 1
 test "$(find "$packages" -type f -name dsclinux | wc -l)" -eq 2
 "$DSCPKG" install --repository "$repo" --packages-dir "$packages" --platform linux_amd64 \
   --resource DscExtras.Linux/directories --version 0.0.4
-test "$(find "$packages" -type f -name dsclinux | wc -l)" -eq 2"$DSCPKG" install --repository "$repo" --packages-dir "$packages" --platform linux_amd64 \
+test "$(find "$packages" -type f -name dsclinux | wc -l)" -eq 2
+"$DSCPKG" install --repository "$repo" --packages-dir "$packages" --platform linux_amd64 \
   --resource DscExtras.PackageManagement/packages --version 0.1.3
 "$DSCPKG" install --repository "$repo" --packages-dir "$packages" --platform linux_amd64 \
   --resource DscExtras.PackageManagement/aptRepositories --version 0.1.3
