@@ -38,10 +38,12 @@ jobs:
         id: version
         run: |
           version=$(jq -er '.version | select(type == "string")' manifests/services.dsc.resource.json)
-          if [[ "$(jq -er '.version' manifests/groups.dsc.resource.json)" != "$version" ]]; then
-            echo "::error::Linux resource manifest versions must agree."
-            exit 1
-          fi
+          for manifest in manifests/*.dsc.resource.json; do
+            if [[ "$(jq -er '.version' "$manifest")" != "$version" ]]; then
+              echo "::error::Linux resource manifest versions must agree ($manifest)."
+              exit 1
+            fi
+          done
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/dsclinux-v* ]]; then
             version="${GITHUB_REF#refs/tags/dsclinux-v}"
           fi
@@ -89,6 +91,18 @@ jobs:
         run: go test ./...
       - name: Race test
         run: go test -race ./...
+      - name: Test file ownership and capabilities in a disposable container
+        run: |
+          test_dir=$(mktemp -d)
+          trap 'rm -rf "$test_dir"' EXIT
+          CGO_ENABLED=0 go test -c -o "$test_dir/filesystem.test" ./internal/filesystem
+          chmod 0755 "$test_dir"
+          docker run --rm --network none --cap-drop ALL \
+            --cap-add CHOWN --cap-add FOWNER --cap-add FSETID --cap-add SETFCAP \
+            --security-opt no-new-privileges --env DSCLINUX_REQUIRE_FILE_PRIVILEGE_TESTS=1 \
+            --mount "type=bind,src=$test_dir,dst=/tests,readonly" \
+            debian:bookworm-slim /tests/filesystem.test -test.v \
+            -test.run '^(TestFileOwnershipChange|TestReplacementPreservesCapabilities)$'
 
   systemd-container:
     runs-on: ubuntu-latest
@@ -148,14 +162,14 @@ jobs:
           package_dir="dist/linux-${GOARCH}"
           mkdir -p "$package_dir"
           go build -trimpath -ldflags "-X main.version=${VERSION}" -o "$package_dir/dsclinux" ./cmd/dsclinux
-          for resource in services groups; do
+          for resource in services groups files directories; do
             jq --arg version "$VERSION" '.version = $version' "manifests/${resource}.dsc.resource.json" > "$package_dir/${resource}.dsc.resource.json"
           done
           cp ../../LICENSE "$package_dir/"
           chmod 755 "$package_dir/dsclinux"
           (
             cd "$package_dir"
-            zip -X "../dsclinux-${VERSION}-linux-${GOARCH}.zip" dsclinux services.dsc.resource.json groups.dsc.resource.json LICENSE
+            zip -X "../dsclinux-${VERSION}-linux-${GOARCH}.zip" dsclinux *.dsc.resource.json LICENSE
           )
       - name: Verify package
         env:
@@ -165,19 +179,26 @@ jobs:
           archive="dist/dsclinux-${VERSION}-linux-${GOARCH}.zip"
           check_dir="dist/check-${GOARCH}"
           unzip -t "$archive"
-          test "$(unzip -Z1 "$archive" | LC_ALL=C sort)" = "$(printf '%s\n' LICENSE dsclinux services.dsc.resource.json groups.dsc.resource.json | LC_ALL=C sort)"
+          test "$(unzip -Z1 "$archive" | LC_ALL=C sort)" = "$(printf '%s\n' LICENSE dsclinux services.dsc.resource.json groups.dsc.resource.json files.dsc.resource.json directories.dsc.resource.json | LC_ALL=C sort)"
           unzip -q "$archive" -d "$check_dir"
           test -x "$check_dir/dsclinux"
-          for resource in services groups; do
+          for resource in services groups files directories; do
             manifest="$check_dir/${resource}.dsc.resource.json"
             test "$(jq -r '.version' "$manifest")" = "$VERSION"
             test "$(jq -r '.type' "$manifest")" = "DscExtras.Linux/${resource}"
             jq -e --arg resource "$resource" '
               . as $manifest | ["get", "test", "set"] | all(
                 . as $operation | $manifest[$operation] |
-                .executable == "dsclinux" and .args == [$resource, $operation]
+                .executable == "dsclinux" and .args == [$resource, $operation] and .input == "stdin"
               )
             ' "$manifest" > /dev/null
+            if [[ "$resource" == files || "$resource" == directories ]]; then
+              jq -e '
+                .export == null and .delete == null and
+                .test.return == "stateAndDiff" and .set.return == "stateAndDiff" and
+                .set.implementsPretest == true and .set.handlesExist == true
+              ' "$manifest" > /dev/null
+            fi
           done
           build_info=$(go version -m "$check_dir/dsclinux")
           grep -Fq 'GOOS=linux' <<< "$build_info"
@@ -229,4 +250,4 @@ jobs:
             --draft \
             --verify-tag \
             --title "dsclinux ${VERSION}" \
-            --notes "Linux AMD64 and ARM64 ZIPs for dsclinux ${VERSION}. Each ZIP contains dsclinux, services.dsc.resource.json, groups.dsc.resource.json, and LICENSE."
+            --notes "Linux AMD64 and ARM64 ZIPs for dsclinux ${VERSION}. Each ZIP contains dsclinux, the services, groups, files, and directories resource manifests, and LICENSE."

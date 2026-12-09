@@ -12,13 +12,14 @@ container, hosted registry, or separate archive upload is necessary.
 
 | Package | Resource types |
 | --- | --- |
-| `dscextras/linux` (`dsclinux`) | `DscExtras.Linux/services`, `DscExtras.Linux/groups` |
+| `dscextras/linux` (`dsclinux`) | `DscExtras.Linux/services`, `DscExtras.Linux/groups`, `DscExtras.Linux/files`, `DscExtras.Linux/directories` |
 | `dscextras/package-management` (`dscpm`) | `DscExtras.PackageManagement/aptRepositories`, `DscExtras.PackageManagement/packages`, `DscExtras.Apt/Repository` (compatibility alias) |
 
 Each resource type resolves to the archive for its **package** and platform, so
-installing services and groups doesn't duplicate the `dsclinux` executable. Resource
-versions are taken directly from the published manifests, not from the main branch.
-The publisher validates release manifest types and versions before adding metadata.
+the Linux resources share one `dsclinux` executable per version. The publisher
+validates manifest types and versions from both release archives. Files and
+directories are indexed together when present. Older releases continue to
+provide services and groups.
 
 ## First-time setup
 
@@ -45,6 +46,10 @@ export DSC_RESOURCE_PATH="$(dscpkg env)"
 dsc resource list
 ```
 
+For releases that include the filesystem resources, use the same install command
+with `--resource DscExtras.Linux/files` or `--resource DscExtras.Linux/directories`
+and select a version that contains them.
+
 `dscpkg` verifies downloaded archive hashes recorded in package descriptors and
 installs each package version once. DSC sees the bundled resource manifests via
 `DSC_RESOURCE_PATH`. Installing a resource registers it locally for later `dscpkg
@@ -60,8 +65,8 @@ using `dscpkg publish --archive-url`. The ZIPs themselves are *not* stored in Pa
 
 The workflow runs `scripts/smoke-test-dsc-resource-repository.sh` to smoke-test
 installation from a local HTTP mirror of the generated Pages site, and verifies that
-the two `dsclinux` resources share one installed executable (and likewise two `dscpm`
-resources).
+resources from the same package version share one installed executable. It also
+checks the filesystem pair when the catalog contains it.
 
 The repository is suitable for public demonstration. As in the current dscpkg model,
 archive hashes provide integrity checks but do not by themselves establish publisher

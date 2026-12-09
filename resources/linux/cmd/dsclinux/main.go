@@ -60,18 +60,25 @@ func main() {
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, manager serviceManager, groupManager groupManager) int {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
-		_, _ = fmt.Fprintln(stdout, "Usage: dsclinux <resource> <get|test|set|export>\nResources: services, groups")
+		_, _ = fmt.Fprintln(stdout, "Usage: dsclinux <resource> <get|test|set|export>\nResources: services, groups, files, directories")
 		return 0
 	}
 	if len(args) == 1 && args[0] == "--version" {
 		_, _ = fmt.Fprintln(stdout, version)
 		return 0
 	}
-	if len(args) != 2 || (args[0] != "services" && args[0] != "groups") {
-		return reportError(stderr, "expected services or groups and one operation: get, test, set, or export")
+	if len(args) != 2 {
+		return reportError(stderr, "expected a resource and one operation: get, test, set, or export")
 	}
 	if args[1] != "get" && args[1] != "test" && args[1] != "set" && args[1] != "export" {
 		return reportError(stderr, "unknown operation")
+	}
+	switch args[0] {
+	case "files", "directories":
+		return runFilesystem(args[0], args[1], stdin, stdout, stderr)
+	case "services", "groups":
+	default:
+		return reportError(stderr, "unknown resource")
 	}
 	if args[0] == "groups" {
 		if args[1] == "export" {
