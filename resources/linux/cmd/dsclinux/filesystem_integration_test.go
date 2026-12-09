@@ -189,6 +189,10 @@ func TestDSCFilesystemIntegration(t *testing.T) {
 	if err := os.WriteFile(source, []byte("from local source"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Link(source, source+"-link"); err != nil {
+		t.Fatal(err)
+	}
+	desired["sourcePath"] = source + "-link"
 	result = invoke("files", "set", desired)
 	result.checkSet(t, true, "sourcePath")
 	if result.After["mode"] != "0640" {

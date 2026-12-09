@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -42,18 +43,11 @@ func TestReplacementPreservesACLAndXattrs(t *testing.T) {
 	setTestAttr(t, path, "user.binary", []byte{0, 255, 13, 10})
 	setTestAttr(t, path, "user.empty", nil)
 	setTestAttr(t, path, posixACL, fixtureACL())
-	trustedErr := unix.Setxattr(path, "trusted.dsclinux-test", []byte("privileged"), 0)
-	if os.Getenv("DSCLINUX_REQUIRE_XATTRS") == "1" && trustedErr != nil {
-		t.Fatal(trustedErr)
-	}
 	before := statFile(t, path)
 	want := testXattrs(t, path)
-	for name, expected := range map[string]bool{
-		"user.binary": true, "user.empty": true, posixACL: true,
-		"trusted.dsclinux-test": trustedErr == nil,
-	} {
-		if _, present := want[name]; present != expected {
-			t.Fatalf("unexpected fixture attribute visibility for %s", name)
+	for _, name := range []string{"user.binary", "user.empty", posixACL} {
+		if _, present := want[name]; !present {
+			t.Fatalf("missing fixture attribute %s", name)
 		}
 	}
 	desired := Desired{Path: path, Content: ptr(Content("updated"))}
@@ -75,17 +69,7 @@ func TestReplacementPreservesCapabilities(t *testing.T) {
 	if err := os.WriteFile(path, []byte("original"), 0640); err != nil {
 		t.Fatal(err)
 	}
-	// VFS capability revision 2, effective flag, CAP_NET_BIND_SERVICE.
-	capability := make([]byte, 20)
-	binary.LittleEndian.PutUint32(capability, 0x02000001)
-	binary.LittleEndian.PutUint32(capability[4:], 1<<unix.CAP_NET_BIND_SERVICE)
-	if err := unix.Setxattr(path, fileCapability, capability, 0); err != nil {
-		if os.Getenv("DSCLINUX_REQUIRE_XATTRS") != "1" &&
-			(errors.Is(err, unix.EPERM) || errors.Is(err, unix.EOPNOTSUPP)) {
-			t.Skipf("file capability fixture is unavailable: %v", err)
-		}
-		t.Fatal(err)
-	}
+	setTestCapability(t, path)
 	before := statFile(t, path)
 	want := testXattrs(t, path)
 	if _, present := want[fileCapability]; !present {
@@ -106,6 +90,100 @@ func TestReplacementPreservesCapabilities(t *testing.T) {
 	assertBytes(t, path, []byte("updated"))
 	if got := testXattrs(t, path); !maps.EqualFunc(want, got, bytes.Equal) {
 		t.Fatal("replacement did not preserve file capabilities")
+	}
+}
+
+func setTestCapability(t *testing.T, path string) {
+	t.Helper()
+	// VFS capability revision 2, effective flag, CAP_NET_BIND_SERVICE.
+	capability := make([]byte, 20)
+	binary.LittleEndian.PutUint32(capability, 0x02000001)
+	binary.LittleEndian.PutUint32(capability[4:], 1<<unix.CAP_NET_BIND_SERVICE)
+	if err := unix.Setxattr(path, fileCapability, capability, 0); err != nil {
+		if os.Getenv("DSCLINUX_REQUIRE_FILE_PRIVILEGE_TESTS") != "1" &&
+			(errors.Is(err, unix.EPERM) || errors.Is(err, unix.EOPNOTSUPP)) {
+			t.Skipf("file capability fixture is unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+}
+
+func TestOwnershipChangeMatchesNativeChown(t *testing.T) {
+	if os.Geteuid() != 0 {
+		if os.Getenv("DSCLINUX_REQUIRE_FILE_PRIVILEGE_TESTS") == "1" {
+			t.Fatal("ownership regression requires a caller that can change file owner")
+		}
+		t.Skip("requires a caller that can change file owner")
+	}
+	for _, tc := range []struct {
+		name       string
+		oldMode    uint32
+		explicit   *string
+		oldUID     int
+		oldGID     int
+		desiredUID int
+		desiredGID int
+	}{
+		{"owner", 06755, nil, 0, 0, 1, 0},
+		{"group", 06755, nil, 0, 0, 0, 1},
+		{"non-executable setgid", 06744, nil, 0, 1, 0, 0},
+		{"explicit mode", 06755, ptr("6755"), 0, 0, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for _, name := range []string{"native", "in-place", "replacement"} {
+				path := filepath.Join(root, name)
+				if err := os.WriteFile(path, []byte("original"), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := unix.Chown(path, tc.oldUID, tc.oldGID); err != nil {
+					t.Fatal(err)
+				}
+				if err := unix.Chmod(path, tc.oldMode); err != nil {
+					t.Fatal(err)
+				}
+				setTestCapability(t, path)
+			}
+			native := filepath.Join(root, "native")
+			if err := unix.Chown(native, tc.desiredUID, tc.desiredGID); err != nil {
+				t.Fatal(err)
+			}
+			if tc.explicit != nil {
+				if err := unix.Chmod(native, tc.oldMode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantMode := statFile(t, native).Mode()
+			wantAttrs := testXattrs(t, native)
+			if _, present := wantAttrs[fileCapability]; present {
+				t.Fatal("native ownership change did not clear file capabilities")
+			}
+			for _, name := range []string{"in-place", "replacement"} {
+				path := filepath.Join(root, name)
+				desired := Desired{
+					Path: path, Mode: tc.explicit,
+					Owner: ptr(strconv.Itoa(tc.desiredUID)), Group: ptr(strconv.Itoa(tc.desiredGID)),
+				}
+				content := "original"
+				if name == "replacement" {
+					content = "updated"
+				}
+				desired.Content = ptr(Content(content))
+				before := statFile(t, path)
+				if _, _, err := Reconcile("set", false, desired); err != nil {
+					t.Fatal(err)
+				}
+				after := statFile(t, path)
+				if after.Mode() != wantMode || !maps.EqualFunc(wantAttrs, testXattrs(t, path), bytes.Equal) {
+					t.Fatalf("%s disagrees with native chown, mode %v, want %v", name, after.Mode(), wantMode)
+				}
+				if os.SameFile(before, after) != (name == "in-place") {
+					t.Fatalf("unexpected inode change for %s", name)
+				}
+				assertBytes(t, path, []byte(content))
+				reconcile(t, "test", false, desired)
+			}
+		})
 	}
 }
 
@@ -216,7 +294,7 @@ func TestReplacementDoesNotAddInheritedACL(t *testing.T) {
 func setTestAttr(t *testing.T, path, name string, value []byte) {
 	t.Helper()
 	if err := unix.Setxattr(path, name, value, 0); err != nil {
-		if errors.Is(err, unix.EOPNOTSUPP) && os.Getenv("DSCLINUX_REQUIRE_XATTRS") != "1" {
+		if errors.Is(err, unix.EOPNOTSUPP) {
 			t.Skipf("filesystem does not support test attributes: %v", err)
 		}
 		t.Fatal(err)

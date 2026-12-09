@@ -72,7 +72,7 @@ func (d Desired) content() (payload, string, error) {
 		}
 		fd, _, err := openEntry(parent, name, false)
 		if err != nil || fd < 0 {
-			return payload{}, "", errors.New("sourcePath must identify an accessible regular file with one link")
+			return payload{}, "", errors.New("sourcePath must identify an accessible regular file")
 		}
 		defer unix.Close(fd)
 		file, err := os.Open(fdPath(fd))

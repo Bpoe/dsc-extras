@@ -18,56 +18,44 @@ const (
 	fileCapability = "security.capability"
 )
 
-func attributeNames(path string) ([]string, error) {
-	var list [maxXattrBytes]byte
-	n, err := unix.Listxattr(path, list[:])
-	if errors.Is(err, unix.EOPNOTSUPP) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fsError("list file attributes", err)
-	}
-	if n == 0 {
-		return nil, nil
-	}
-	if list[n-1] != 0 {
-		return nil, errors.New("invalid file attribute list")
-	}
-	return strings.Split(string(list[:n-1]), "\x00"), nil
-}
-
 func readXattrs(fd int) (map[string][]byte, error) {
 	path := fdPath(fd)
-	names, err := attributeNames(path)
-	if err != nil {
-		return nil, err
+	var buf [maxXattrBytes]byte
+	n, err := unix.Listxattr(path, buf[:])
+	if err != nil && !errors.Is(err, unix.EOPNOTSUPP) {
+		return nil, fsError("list file attributes", err)
 	}
-	// Probe well-known security attributes explicitly as some filesystems or
-	// policies may omit them from listxattr.
+	// Read known security attributes even if they are omitted from the list.
 	requested := map[string]bool{
-		posixACL: false, "system.nfs4_acl": false,
-		"security.selinux": false, fileCapability: false,
+		posixACL: false, "security.selinux": false, fileCapability: false,
 		"security.ima": false, "security.evm": false,
 	}
-	for _, name := range names {
-		requested[name] = true
+	if n > 0 {
+		for name := range strings.SplitSeq(string(buf[:n-1]), "\x00") {
+			requested[name] = true
+		}
 	}
-	var value [maxXattrBytes]byte
 	attrs := make(map[string][]byte)
 	for name, listed := range requested {
-		n, err := unix.Getxattr(path, name, value[:])
+		n, err := unix.Getxattr(path, name, buf[:])
 		if !listed && (errors.Is(err, unix.ENODATA) || errors.Is(err, unix.EOPNOTSUPP)) {
 			continue
 		}
 		if err != nil {
 			return nil, fsError("read file attribute", err)
 		}
-		attrs[name] = bytes.Clone(value[:n])
+		attrs[name] = bytes.Clone(buf[:n])
 	}
 	return attrs, nil
 }
 
-func preserveXattrs(fd int, want map[string][]byte) error {
+func preserveXattrs(fd int, original map[string][]byte) error {
+	// Capabilities are handled after chmod and chown.
+	want := original
+	if _, present := original[fileCapability]; present {
+		want = maps.Clone(original)
+		delete(want, fileCapability)
+	}
 	have, err := readXattrs(fd)
 	if err != nil {
 		return err

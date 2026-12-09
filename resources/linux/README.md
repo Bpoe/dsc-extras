@@ -460,12 +460,15 @@ Files additionally accept one of these write-only properties:
 Omitting all three content properties preserves an existing file and creates an
 empty file when missing. An empty `content` string manages an empty file.
 Set stages content privately on the destination filesystem and publishes it
-atomically. It preserves accessible extended attributes, including ACLs,
-SELinux labels, and file capabilities, and removes extra attributes inherited
-during staging. An explicit `mode` applies Linux `chmod` semantics to the
-preserved ACL. Omitting `mode` preserves the existing ACL exactly. Set leaves
-the original file in place if a discovered attribute cannot be reproduced or
-if the file has IMA or EVM integrity metadata.
+atomically. It preserves accessible extended attributes, including ACLs and
+SELinux labels, and removes extra attributes inherited during staging. An
+explicit `mode` applies Linux `chmod` semantics to the preserved ACL. Omitting
+`mode` preserves the ACL exactly. File ownership changes follow Linux
+`chown` semantics for set-ID bits and file capabilities, both in place and
+during replacement. Only an explicit `mode` reapplies set-ID bits cleared by
+`chown`. Content replacement with unchanged ownership retains file
+capabilities. Set leaves the original file in place if a discovered attribute
+cannot be reproduced or if the file has IMA or EVM integrity metadata.
 
 An unprivileged caller can replace files they own when filesystem permissions
 allow it. Linux can hide attributes such as `trusted.*` from the caller.
@@ -476,9 +479,11 @@ publishing changes. With `_exist: false` only existence is managed.
 Directory properties apply to the directory itself. Nonempty directories fail
 removal. The resources require existing parent directories and run with the
 caller's identity. Choose clean paths without dot segments, repeated slashes, or
-trailing slashes. Release builds resolve names via local user and group files. Symlinks anywhere in either path, regular files with multiple
-hard links, and conflicting object types are errors. Use parent directories whose
-entries are controlled by trusted users. File content checks require the caller
+trailing slashes. Release builds resolve names via local user and group
+files. Symlinks anywhere in either path and conflicting object types are
+errors. Managed files must have exactly one hard link. Read-only
+`sourcePath` inputs may have multiple hard links. Use parent directories
+whose entries are controlled by trusted users. File content checks require the caller
 to have read access to the destination and source. The resources use Linux procfs
 for operations on pinned descriptors. JSON input has a 1 MiB limit. Use
 `sourcePath` for larger content.
@@ -571,8 +576,10 @@ commands/NSS lookups. They require neither root nor a running systemd instance.
 DSC CLI integration tests use fake service and group managers in child test
 processes and real filesystem operations in temporary directories. They skip
 when DSC is unavailable unless `DSCLINUX_REQUIRE_DSC=1`. CI also runs
-filesystem regression tests in a disposable Docker container to exercise
-SELinux labels, file capabilities, and privileged extended attribute fixtures.
+the ownership and file capability regression tests in a disposable Docker
+container with a restricted set of capabilities. The native test suite
+checks ACLs and user attributes. The stored SELinux label test runs when
+the local filesystem and execution context support the fixture.
 
 The opt-in real-systemd test needs Docker supporting privileged containers and
 private cgroup namespaces. It builds a disposable Debian systemd image and

@@ -95,9 +95,15 @@ func TestFileReconciliation(t *testing.T) {
 	if err := os.WriteFile(source, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	local := Desired{Path: path, SourcePath: &source}
+	link := source + "-link"
+	if err := os.Link(source, link); err != nil {
+		t.Fatal(err)
+	}
+	local := Desired{Path: path, SourcePath: &link}
+	reconcile(t, "test", false, local, "sourcePath")
 	reconcile(t, "set", false, local, "sourcePath")
 	assertBytes(t, path, data)
+	assertBytes(t, source, data)
 	reconcile(t, "set", false, local)
 	reconcile(t, "set", false, Desired{Path: path, Content: ptr(Content(""))}, "content")
 	assertBytes(t, path, nil)

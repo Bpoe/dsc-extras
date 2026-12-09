@@ -141,6 +141,9 @@ func Reconcile(operation string, directory bool, desired Desired) (State, []stri
 	}
 	if fd >= 0 {
 		defer unix.Close(fd)
+		if !directory && stat.Nlink != 1 {
+			return State{}, nil, errors.New("regular file must have exactly one hard link")
+		}
 	}
 	differences := []string{}
 	if operation == "get" {
@@ -206,9 +209,6 @@ func Reconcile(operation string, directory bool, desired Desired) (State, []stri
 	}
 	if err != nil {
 		return State{}, nil, err
-	}
-	if len(m.differences(stat, nil)) != 0 {
-		return State{}, nil, errors.New("filesystem metadata did not converge")
 	}
 	return state(desired.Path, stat), differences, nil
 }

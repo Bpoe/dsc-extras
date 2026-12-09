@@ -84,9 +84,6 @@ func entryStat(fd int, directory bool) (*unix.Stat_t, error) {
 	if stat.Mode&unix.S_IFMT != kind {
 		return nil, errors.New("filesystem entry has a conflicting type")
 	}
-	if !directory && stat.Nlink != 1 {
-		return nil, errors.New("regular file must have exactly one hard link")
-	}
 	return &stat, nil
 }
 
@@ -132,10 +129,6 @@ func setMetadata(parent int, name string, fd int, directory bool, m metadata) (*
 	if err != nil {
 		return nil, err
 	}
-	mode := m.mode
-	if mode < 0 {
-		mode = int(before.Mode & 07777)
-	}
 	uid, gid := m.uid, m.gid
 	if uid == int(before.Uid) {
 		uid = -1
@@ -148,22 +141,22 @@ func setMetadata(parent int, name string, fd int, directory bool, m metadata) (*
 			return nil, fsError("set filesystem ownership", err)
 		}
 	}
-	// Linux may clear special mode bits on chown. Restore the intended mode
-	// even if mode was unmanaged and matched before the ownership change.
-	var stat unix.Stat_t
-	if err := unix.Fstat(fd, &stat); err != nil {
-		return nil, fsError("stat filesystem entry", err)
-	}
-	if mode != int(stat.Mode&07777) {
-		if err := unix.Chmod(fdPath(fd), uint32(mode)); err != nil {
-			return nil, fsError("set filesystem mode", err)
+	if m.mode >= 0 {
+		var stat unix.Stat_t
+		if err := unix.Fstat(fd, &stat); err != nil {
+			return nil, fsError("stat filesystem entry", err)
+		}
+		if uint32(m.mode) != stat.Mode&07777 {
+			if err := unix.Chmod(fdPath(fd), uint32(m.mode)); err != nil {
+				return nil, fsError("set filesystem mode", err)
+			}
 		}
 	}
 	after, err := checkEntry(parent, name, fd, directory)
 	if err != nil {
 		return nil, err
 	}
-	if after.Mode&07777 != uint32(mode) || len(m.differences(after, nil)) != 0 {
+	if len(m.differences(after, nil)) != 0 {
 		return nil, errors.New("filesystem metadata did not converge")
 	}
 	return after, nil
@@ -172,22 +165,6 @@ func setMetadata(parent int, name string, fd int, directory bool, m metadata) (*
 // Stage in a private directory on the destination filesystem so verified
 // contents and final metadata are in place before the file is visible.
 func replaceFile(parent int, name string, previous int, stat *unix.Stat_t, m metadata, content payload) (*unix.Stat_t, error) {
-	modeManaged := m.mode >= 0
-	if !modeManaged {
-		m.mode = 0600
-		if stat != nil {
-			m.mode = int(stat.Mode & 07777)
-		}
-	}
-	if stat != nil {
-		if m.uid < 0 {
-			m.uid = int(stat.Uid)
-		}
-		if m.gid < 0 {
-			m.gid = int(stat.Gid)
-		}
-	}
-
 	stageName, stage, err := stageDirectory(parent)
 	if err != nil {
 		return nil, err
@@ -210,20 +187,6 @@ func replaceFile(parent int, name string, previous int, stat *unix.Stat_t, m met
 	defer unix.Unlinkat(stage, entry, 0)
 	file := os.NewFile(uintptr(fd), entry)
 	defer file.Close()
-	var attributes map[string][]byte
-	if previous >= 0 {
-		attributes, err = readXattrs(previous)
-		if err != nil {
-			return nil, err
-		}
-		// Integrity metadata can authenticate the old bytes or inode.
-		if _, signed := attributes["security.ima"]; signed {
-			return nil, errors.New("cannot preserve content integrity metadata across file replacement")
-		}
-		if _, signed := attributes["security.evm"]; signed {
-			return nil, errors.New("cannot preserve content integrity metadata across file replacement")
-		}
-	}
 	if _, err := io.Copy(file, content.reader()); err != nil {
 		return nil, fsError("write staged file", err)
 	}
@@ -234,38 +197,8 @@ func replaceFile(parent int, name string, previous int, stat *unix.Stat_t, m met
 	if !match {
 		return nil, errors.New("staged file content did not converge")
 	}
-	// Preserve attributes while the staged file is writable. Then let the
-	// kernel apply the final mode to the copied access ACL.
-	capability, hasCapability := attributes[fileCapability]
-	if attributes != nil {
-		interim := m
-		interim.mode = 0600
-		if _, err := setMetadata(stage, entry, fd, false, interim); err != nil {
-			return nil, err
-		}
-		delete(attributes, fileCapability)
-		if err := preserveXattrs(fd, attributes); err != nil {
-			return nil, err
-		}
-	}
-	if _, err := setMetadata(stage, entry, fd, false, m); err != nil {
+	if err := stageFileMetadata(fd, previous, stat, m); err != nil {
 		return nil, err
-	}
-	for _, name := range []string{posixACL, "system.nfs4_acl", "security.selinux"} {
-		if value, present := attributes[name]; present && (!modeManaged || name == "security.selinux") {
-			if err := verifyXattr(fd, name, value); err != nil {
-				return nil, err
-			}
-		}
-	}
-	// Content writes, chown, and chmod can affect file capabilities.
-	if hasCapability {
-		if err := unix.Fsetxattr(fd, fileCapability, capability, 0); err != nil {
-			return nil, fsError("preserve file capabilities", err)
-		}
-		if err := verifyXattr(fd, fileCapability, capability); err != nil {
-			return nil, err
-		}
 	}
 	if err := file.Sync(); err != nil {
 		return nil, fsError("sync staged file", err)
@@ -287,6 +220,101 @@ func replaceFile(parent int, name string, previous int, stat *unix.Stat_t, m met
 		return nil, fsError("publish file", err)
 	}
 	return checkEntry(parent, name, fd, false)
+}
+
+// stageFileMetadata works on an unpublished inode after all content writes.
+func stageFileMetadata(fd, previous int, original *unix.Stat_t, m metadata) error {
+	var staged unix.Stat_t
+	if err := unix.Fstat(fd, &staged); err != nil {
+		return fsError("stat staged file", err)
+	}
+	mode := m.mode
+	var attrs map[string][]byte
+	ownershipChanged := false
+	if original == nil {
+		if mode < 0 {
+			mode = 0600
+		}
+	} else {
+		if m.uid < 0 {
+			m.uid = int(original.Uid)
+		}
+		if m.gid < 0 {
+			m.gid = int(original.Gid)
+		}
+		ownershipChanged = uint32(m.uid) != original.Uid || uint32(m.gid) != original.Gid
+		if mode < 0 {
+			mode = int(original.Mode & 07777)
+		}
+		var err error
+		attrs, err = readXattrs(previous)
+		if err != nil {
+			return err
+		}
+		for _, name := range []string{"security.ima", "security.evm"} {
+			if _, present := attrs[name]; present {
+				return errors.New("cannot preserve content integrity metadata across file replacement")
+			}
+		}
+		// A restrictive umask can prevent user.* writes on the stage.
+		if staged.Mode&0600 != 0600 {
+			if err := unix.Fchmod(fd, 0600); err != nil {
+				return fsError("prepare staged file mode", err)
+			}
+		}
+		if err := preserveXattrs(fd, attrs); err != nil {
+			return err
+		}
+	}
+
+	// With unmanaged mode, let chown clear the same bits it would clear on
+	// the original. For non-executable setgid, Linux checks the old group.
+	chownLast := ownershipChanged && m.mode < 0
+	if chownLast {
+		if mode&unix.S_ISGID != 0 && mode&unix.S_IXGRP == 0 && staged.Gid != original.Gid {
+			if err := unix.Fchown(fd, -1, int(original.Gid)); err != nil {
+				return fsError("prepare staged file group", err)
+			}
+		}
+		if err := unix.Fchmod(fd, uint32(mode)); err != nil {
+			return fsError("set staged file mode", err)
+		}
+	}
+	if chownLast || (m.uid >= 0 && uint32(m.uid) != staged.Uid) || (m.gid >= 0 && uint32(m.gid) != staged.Gid) {
+		if err := unix.Fchown(fd, m.uid, m.gid); err != nil {
+			return fsError("set staged file ownership", err)
+		}
+	}
+	if !chownLast {
+		if err := unix.Fchmod(fd, uint32(mode)); err != nil {
+			return fsError("set staged file mode", err)
+		}
+	}
+	if acl, present := attrs[posixACL]; present && m.mode < 0 {
+		if err := verifyXattr(fd, posixACL, acl); err != nil {
+			return err
+		}
+	}
+	// A chown on the destination clears its capabilities. A chown used only
+	// to give the stage the original ownership must not have that effect.
+	if capability, present := attrs[fileCapability]; present && !ownershipChanged {
+		if err := unix.Fsetxattr(fd, fileCapability, capability, 0); err != nil {
+			return fsError("preserve file capabilities", err)
+		}
+		if err := verifyXattr(fd, fileCapability, capability); err != nil {
+			return err
+		}
+	}
+	if err := unix.Fstat(fd, &staged); err != nil {
+		return fsError("stat staged file", err)
+	}
+	if !chownLast {
+		m.mode = mode
+	}
+	if len(m.differences(&staged, nil)) != 0 {
+		return errors.New("staged file metadata did not converge")
+	}
+	return nil
 }
 
 func makeDirectory(parent int, name string, m metadata) (*unix.Stat_t, error) {

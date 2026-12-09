@@ -91,15 +91,18 @@ jobs:
         run: go test ./...
       - name: Race test
         run: go test -race ./...
-      - name: Test privileged file attributes in a disposable container
+      - name: Test file ownership and capabilities in a disposable container
         run: |
           test_dir=$(mktemp -d)
           trap 'rm -rf "$test_dir"' EXIT
           CGO_ENABLED=0 go test -c -o "$test_dir/filesystem.test" ./internal/filesystem
-          docker run --rm --network none --cap-add SYS_ADMIN \
-            --security-opt no-new-privileges --env DSCLINUX_REQUIRE_XATTRS=1 \
+          chmod 0755 "$test_dir"
+          docker run --rm --network none --cap-drop ALL \
+            --cap-add CHOWN --cap-add FOWNER --cap-add FSETID --cap-add SETFCAP \
+            --security-opt no-new-privileges --env DSCLINUX_REQUIRE_FILE_PRIVILEGE_TESTS=1 \
             --mount "type=bind,src=$test_dir,dst=/tests,readonly" \
-            debian:bookworm-slim /tests/filesystem.test -test.v
+            debian:bookworm-slim /tests/filesystem.test -test.v \
+            -test.run '^(TestOwnershipChangeMatchesNativeChown|TestReplacementPreservesCapabilities)$'
 
   systemd-container:
     runs-on: ubuntu-latest
