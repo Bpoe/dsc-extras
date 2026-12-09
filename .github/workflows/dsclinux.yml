@@ -102,7 +102,7 @@ jobs:
             --security-opt no-new-privileges --env DSCLINUX_REQUIRE_FILE_PRIVILEGE_TESTS=1 \
             --mount "type=bind,src=$test_dir,dst=/tests,readonly" \
             debian:bookworm-slim /tests/filesystem.test -test.v \
-            -test.run '^(TestOwnershipChangeMatchesNativeChown|TestReplacementPreservesCapabilities)$'
+            -test.run '^(TestFileOwnershipChange|TestReplacementPreservesCapabilities)$'
 
   systemd-container:
     runs-on: ubuntu-latest

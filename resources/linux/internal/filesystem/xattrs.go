@@ -91,13 +91,17 @@ func preserveXattrs(fd int, original map[string][]byte) error {
 	return nil
 }
 
+// A nil value means the attribute must be absent.
 func verifyXattr(fd int, name string, want []byte) error {
 	var value [maxXattrBytes]byte
 	n, err := unix.Fgetxattr(fd, name, value[:])
+	if want == nil && (errors.Is(err, unix.ENODATA) || errors.Is(err, unix.EOPNOTSUPP)) {
+		return nil
+	}
 	if err != nil {
 		return fsError("verify staged file attribute", err)
 	}
-	if !bytes.Equal(value[:n], want) {
+	if want == nil || !bytes.Equal(value[:n], want) {
 		return errors.New("staged file attribute differs from destination attribute")
 	}
 	return nil

@@ -108,7 +108,7 @@ func setTestCapability(t *testing.T, path string) {
 	}
 }
 
-func TestOwnershipChangeMatchesNativeChown(t *testing.T) {
+func TestFileOwnershipChange(t *testing.T) {
 	if os.Geteuid() != 0 {
 		if os.Getenv("DSCLINUX_REQUIRE_FILE_PRIVILEGE_TESTS") == "1" {
 			t.Fatal("ownership regression requires a caller that can change file owner")
@@ -153,7 +153,7 @@ func TestOwnershipChangeMatchesNativeChown(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			wantMode := statFile(t, native).Mode()
+			nativeMode := statFile(t, native).Mode()
 			wantAttrs := testXattrs(t, native)
 			if _, present := wantAttrs[fileCapability]; present {
 				t.Fatal("native ownership change did not clear file capabilities")
@@ -164,9 +164,12 @@ func TestOwnershipChangeMatchesNativeChown(t *testing.T) {
 					Path: path, Mode: tc.explicit,
 					Owner: ptr(strconv.Itoa(tc.desiredUID)), Group: ptr(strconv.Itoa(tc.desiredGID)),
 				}
-				content := "original"
+				content, wantMode := "original", nativeMode
 				if name == "replacement" {
 					content = "updated"
+					if tc.explicit == nil {
+						wantMode &^= os.ModeSetuid | os.ModeSetgid
+					}
 				}
 				desired.Content = ptr(Content(content))
 				before := statFile(t, path)
@@ -175,7 +178,7 @@ func TestOwnershipChangeMatchesNativeChown(t *testing.T) {
 				}
 				after := statFile(t, path)
 				if after.Mode() != wantMode || !maps.EqualFunc(wantAttrs, testXattrs(t, path), bytes.Equal) {
-					t.Fatalf("%s disagrees with native chown, mode %v, want %v", name, after.Mode(), wantMode)
+					t.Fatalf("%s has unexpected mode or attributes, mode %v, want %v", name, after.Mode(), wantMode)
 				}
 				if os.SameFile(before, after) != (name == "in-place") {
 					t.Fatalf("unexpected inode change for %s", name)

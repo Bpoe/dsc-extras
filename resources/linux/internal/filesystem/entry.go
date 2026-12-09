@@ -245,6 +245,9 @@ func stageFileMetadata(fd, previous int, original *unix.Stat_t, m metadata) erro
 		ownershipChanged = uint32(m.uid) != original.Uid || uint32(m.gid) != original.Gid
 		if mode < 0 {
 			mode = int(original.Mode & 07777)
+			if ownershipChanged {
+				mode &^= unix.S_ISUID | unix.S_ISGID
+			}
 		}
 		var err error
 		attrs, err = readXattrs(previous)
@@ -267,39 +270,30 @@ func stageFileMetadata(fd, previous int, original *unix.Stat_t, m metadata) erro
 		}
 	}
 
-	// With unmanaged mode, let chown clear the same bits it would clear on
-	// the original. For non-executable setgid, Linux checks the old group.
-	chownLast := ownershipChanged && m.mode < 0
-	if chownLast {
-		if mode&unix.S_ISGID != 0 && mode&unix.S_IXGRP == 0 && staged.Gid != original.Gid {
-			if err := unix.Fchown(fd, -1, int(original.Gid)); err != nil {
-				return fsError("prepare staged file group", err)
-			}
-		}
-		if err := unix.Fchmod(fd, uint32(mode)); err != nil {
-			return fsError("set staged file mode", err)
-		}
-	}
-	if chownLast || (m.uid >= 0 && uint32(m.uid) != staged.Uid) || (m.gid >= 0 && uint32(m.gid) != staged.Gid) {
+	if (m.uid >= 0 && uint32(m.uid) != staged.Uid) || (m.gid >= 0 && uint32(m.gid) != staged.Gid) {
 		if err := unix.Fchown(fd, m.uid, m.gid); err != nil {
 			return fsError("set staged file ownership", err)
 		}
 	}
-	if !chownLast {
-		if err := unix.Fchmod(fd, uint32(mode)); err != nil {
-			return fsError("set staged file mode", err)
-		}
+	if err := unix.Fchmod(fd, uint32(mode)); err != nil {
+		return fsError("set staged file mode", err)
 	}
-	if acl, present := attrs[posixACL]; present && m.mode < 0 {
-		if err := verifyXattr(fd, posixACL, acl); err != nil {
-			return err
+	if original != nil {
+		// The copied ACL was verified before chmod. With a managed mode,
+		// chmod intentionally updates the ACL and we verify the resulting mode.
+		if m.mode < 0 {
+			if err := verifyXattr(fd, posixACL, attrs[posixACL]); err != nil {
+				return err
+			}
 		}
-	}
-	// A chown on the destination clears its capabilities. A chown used only
-	// to give the stage the original ownership must not have that effect.
-	if capability, present := attrs[fileCapability]; present && !ownershipChanged {
-		if err := unix.Fsetxattr(fd, fileCapability, capability, 0); err != nil {
-			return fsError("preserve file capabilities", err)
+		var capability []byte
+		if !ownershipChanged {
+			capability = attrs[fileCapability]
+		}
+		if capability != nil {
+			if err := unix.Fsetxattr(fd, fileCapability, capability, 0); err != nil {
+				return fsError("preserve file capabilities", err)
+			}
 		}
 		if err := verifyXattr(fd, fileCapability, capability); err != nil {
 			return err
@@ -308,9 +302,7 @@ func stageFileMetadata(fd, previous int, original *unix.Stat_t, m metadata) erro
 	if err := unix.Fstat(fd, &staged); err != nil {
 		return fsError("stat staged file", err)
 	}
-	if !chownLast {
-		m.mode = mode
-	}
+	m.mode = mode
 	if len(m.differences(&staged, nil)) != 0 {
 		return errors.New("staged file metadata did not converge")
 	}

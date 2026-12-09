@@ -463,11 +463,11 @@ Set stages content privately on the destination filesystem and publishes it
 atomically. It preserves accessible extended attributes, including ACLs and
 SELinux labels, and removes extra attributes inherited during staging. An
 explicit `mode` applies Linux `chmod` semantics to the preserved ACL. Omitting
-`mode` preserves the ACL exactly. File ownership changes follow Linux
-`chown` semantics for set-ID bits and file capabilities, both in place and
-during replacement. Only an explicit `mode` reapplies set-ID bits cleared by
-`chown`. Content replacement with unchanged ownership retains file
-capabilities. Set leaves the original file in place if a discovered attribute
+`mode` preserves the ACL exactly. An in-place ownership change uses Linux
+`chown` semantics. If replacement changes the owner or group, Set clears
+unmanaged setuid and setgid bits and drops file capabilities. An explicit
+`mode` can set the requested bits when Linux permits it. Replacement with
+unchanged ownership retains file capabilities. Set leaves the original file in place if a discovered attribute
 cannot be reproduced or if the file has IMA or EVM integrity metadata.
 
 An unprivileged caller can replace files they own when filesystem permissions
