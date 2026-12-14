@@ -16,28 +16,33 @@ Download the appropriate ZIP archives from the
 [DSC Extras releases](https://github.com/Bpoe/dsc-extras/releases) page.
 For the Linux resources, select the `dscpm` (package management) and `dsclinux`
 (services, groups, files, and directories) releases for your architecture
-(AMD64 or ARM64). Extract each archive into its own directory, keeping the
-executable and all DSC manifests together.
+(AMD64 or ARM64).
 
-For example, after downloading the Linux AMD64 archives:
+Extract the archives and install the executables and their DSC resource
+manifests into `/usr/local/bin`. For example, after downloading the Linux
+AMD64 archives:
 
 ```bash
-pm_dir="$HOME/.local/share/dsc-extras/dscpm"
-linux_dir="$HOME/.local/share/dsc-extras/dsclinux"
-mkdir -p "$pm_dir" "$linux_dir"
-unzip dscpm-0.1.3-linux-amd64.zip -d "$pm_dir"
-unzip dsclinux-0.0.4-linux-amd64.zip -d "$linux_dir"
-chmod +x "$pm_dir/dscpm" "$linux_dir/dsclinux"
-export PATH="$pm_dir:$linux_dir:$PATH"
+unzip dscpm-0.1.3-linux-amd64.zip -d dscpm
+unzip dsclinux-0.0.4-linux-amd64.zip -d dsclinux
+
+sudo install -m 0755 dscpm/dscpm dsclinux/dsclinux /usr/local/bin/
+sudo install -m 0644 dscpm/*.dsc.resource.json dsclinux/*.dsc.resource.json /usr/local/bin/
 ```
 
 Substitute the filenames for the versions and architecture you downloaded.
-DSC discovers manifests on `PATH` by default. If you explicitly configure
-`DSC_RESOURCE_PATH`, include both component directories in it as well,
-preserving existing entries:
+`/usr/local/bin` is normally already on `PATH`. If it is not, add it:
 
 ```bash
-export DSC_RESOURCE_PATH="$pm_dir:$linux_dir${DSC_RESOURCE_PATH:+:$DSC_RESOURCE_PATH}"
+export PATH="/usr/local/bin:$PATH"
+```
+
+DSC discovers manifests on `PATH` by default. If `DSC_RESOURCE_PATH` is
+explicitly set, make sure it also includes `/usr/local/bin`, preserving any
+existing entries:
+
+```bash
+export DSC_RESOURCE_PATH="/usr/local/bin${DSC_RESOURCE_PATH:+:$DSC_RESOURCE_PATH}"
 ```
 
 Verify that DSC can discover the resources:
@@ -46,14 +51,12 @@ Verify that DSC can discover the resources:
 dsc resource list 'DscExtras.*/*'
 ```
 
-Persist the relevant environment variables in your shell configuration or
-configure them for the account or service that runs DSC. For system-wide
-or root execution, install the components into trusted, administrator-owned
-directories and configure that execution environment instead of using
-user-writable directories.
+Ensure `/usr/local/bin` is also on the `PATH` of any account or service that
+runs DSC, and include it in that environment's `DSC_RESOURCE_PATH` if set.
 
 For the Azure Key Vault extension, see its
 [installation instructions](extensions/azure-keyvault/README.md#install).
+
 
 ### Deploy resources with dscpkg
 
